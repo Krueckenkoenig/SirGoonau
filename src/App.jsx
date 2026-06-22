@@ -1349,33 +1349,6 @@ function Aktivitas({ members, setMembers, config, setConfig, data, onImport }) {
         </Box>
       )}
 
-      <Box title="Zugang & Konten">
-        {auth.enabled ? (
-          <div style={{ fontSize: 12.5, color: "#6B7280", lineHeight: 1.7 }}>
-            Der Workspace ist durch eine <b>echte Anmeldung</b> geschützt: Jedes Mitglied hat ein eigenes Konto (E-Mail + Passwort), und ohne Konto kommt niemand an die Daten.
-            <div style={{ marginTop: 10 }}>
-              <b style={{ color: G }}>Neue Mitglieder aufnehmen / Konten verwalten:</b> im Supabase-Dashboard unter <b>Authentication → Users → Add user</b> (E-Mail + Startpasswort vergeben). Ein Mitglied entfernen geht ebenda über <b>Delete user</b>.
-            </div>
-            <div style={{ marginTop: 10 }}>
-              <b style={{ color: G }}>Eigenes Passwort/Namen ändern:</b> unter <b>Mein Bereich → Konto</b>.
-            </div>
-            <div style={{ marginTop: 10, color: "#9CA3AF" }}>Es gibt bewusst kein gemeinsames „Seiten-Passwort" mehr – das wäre nie wirklich geheim gewesen. Die Anmeldung pro Person ist sicherer.</div>
-          </div>
-        ) : (
-          <div style={{ fontSize: 12.5, color: "#6B7280", lineHeight: 1.7 }}>
-            Diese Version läuft <b>ohne eingerichtete Cloud</b>, daher ohne echte Anmeldung – die Daten liegen nur lokal auf diesem Gerät. Sobald in <code>config.js</code> die Supabase-Zugangsdaten eingetragen und das Projekt neu veröffentlicht ist, gilt die echte Anmeldung mit eigenem Konto pro Mitglied.
-          </div>
-        )}
-      </Box>
-
-      <Box title="Datensicherung">
-        <div style={{ fontSize: 12, color: "#6B7280", marginBottom: 12, lineHeight: 1.6 }}>Alle Daten liegen in der gemeinsamen Cloud des Workspaces. Lade regelmäßig ein Backup herunter, um auf Nummer sicher zu gehen.</div>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button onClick={exportJSON} style={btnP}>↓ Backup herunterladen</button>
-          <button onClick={() => fileRef.current?.click()} style={btnG}>↑ Backup einspielen</button>
-          <input ref={fileRef} type="file" accept="application/json" onChange={importJSON} style={{ display: "none" }} />
-        </div>
-      </Box>
     </div>
   );
 }
