@@ -1,23 +1,21 @@
 // ─────────────────────────────────────────────────────────
-//  Speicher-Schicht
+//  Speicher-Schicht + echte Anmeldung (Supabase Auth)
 //
 //  storage.get(key, shared) / storage.set(key, value, shared)
+//   shared = true   → GEMEINSAME Daten (in der Supabase-Cloud, sobald
+//                     in config.js URL + Key hinterlegt sind). Lesen/
+//                     Schreiben ist per Datenbank-Regel nur für
+//                     angemeldete Mitglieder erlaubt.
+//   shared = false  → PRIVATE Daten ("Mein Bereich"): immer nur lokal
+//                     auf dem jeweiligen Gerät.
 //
-//   shared = true   → GEMEINSAME Daten (Veranstaltungen, Aufgaben,
-//                     Paukplan, Wiki, Mitglieder, Zugangscode).
-//                     Liegen in der Supabase-Cloud, sobald in
-//                     config.js URL + Key hinterlegt sind – dann
-//                     sehen alle Aktiven dasselbe. Ohne Cloud:
-//                     lokaler Fallback (nur auf diesem Gerät).
-//
-//   shared = false  → PRIVATE Daten ("Mein Bereich", Anmeldung).
-//                     Bleiben IMMER nur lokal auf dem jeweiligen
-//                     Gerät/Browser – kommen nie in die Cloud.
+//  auth.*  → Anmeldung mit E-Mail + Passwort über Supabase.
+//            Konten legt der Admin im Supabase-Dashboard an
+//            (Authentication → Users). Selbstregistrierung ist aus.
 // ─────────────────────────────────────────────────────────
 import { createClient } from "@supabase/supabase-js";
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config";
 
-// Cloud nur aktiv, wenn echte Werte eingetragen wurden
 const cloudEnabled =
   !!SUPABASE_URL &&
   !!SUPABASE_ANON_KEY &&
@@ -33,20 +31,12 @@ export const isCloudEnabled = cloudEnabled;
 
 // ── lokale Helfer ───────────────────────────────────────
 function lsGet(k) {
-  try {
-    const v = localStorage.getItem(k);
-    return v === null ? null : { value: v };
-  } catch {
-    return null;
-  }
+  try { const v = localStorage.getItem(k); return v === null ? null : { value: v }; }
+  catch { return null; }
 }
 function lsSet(k, value) {
-  try {
-    localStorage.setItem(k, value);
-    return { value };
-  } catch {
-    return null;
-  }
+  try { localStorage.setItem(k, value); return { value }; }
+  catch { return null; }
 }
 
 export const storage = {
@@ -54,26 +44,19 @@ export const storage = {
     if (shared) {
       if (cloudEnabled) {
         const { data, error } = await supabase
-          .from("kv_store")
-          .select("value")
-          .eq("key", key)
-          .maybeSingle();
+          .from("kv_store").select("value").eq("key", key).maybeSingle();
         if (error || !data) return null;
         return { value: data.value };
       }
-      // gemeinsam, aber keine Cloud eingerichtet → lokaler Fallback
-      return lsGet(key);
+      return lsGet(key); // gemeinsam, aber keine Cloud → lokaler Fallback
     }
-    // privat → immer nur lokal, eigener Namensraum
-    return lsGet("priv:" + key);
+    return lsGet("priv:" + key); // privat → immer lokal
   },
-
   async set(key, value, shared = false) {
     if (shared) {
       if (cloudEnabled) {
         const { error } = await supabase
-          .from("kv_store")
-          .upsert({ key, value, updated_at: new Date().toISOString() });
+          .from("kv_store").upsert({ key, value, updated_at: new Date().toISOString() });
         return error ? null : { value };
       }
       return lsSet(key, value);
@@ -82,18 +65,55 @@ export const storage = {
   },
 };
 
-// Realtime (optional): ruft callback auf, sobald jemand etwas ändert.
-// Der Planer aktualisiert ohnehin alle 25 s automatisch; diese Funktion
-// steht für künftige Erweiterungen bereit.
-export function subscribeToChanges(callback) {
-  if (!cloudEnabled) return () => {};
-  const channel = supabase
-    .channel("kv-changes")
-    .on(
-      "postgres_changes",
-      { event: "*", schema: "public", table: "kv_store" },
-      callback
-    )
-    .subscribe();
-  return () => supabase.removeChannel(channel);
-}
+// ── Anmeldung (Supabase Auth) ───────────────────────────
+export const auth = {
+  // true = echte Anmeldung verfügbar (Cloud eingerichtet)
+  enabled: cloudEnabled,
+
+  async getUser() {
+    if (!cloudEnabled) return null;
+    try { const { data } = await supabase.auth.getUser(); return data?.user || null; }
+    catch { return null; }
+  },
+
+  async signIn(email, password) {
+    if (!cloudEnabled) return { error: "Keine Cloud konfiguriert." };
+    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+    return { user: data?.user || null, error: error ? error.message : null };
+  },
+
+  async signOut() {
+    if (!cloudEnabled) return;
+    try { await supabase.auth.signOut(); } catch {}
+  },
+
+  async resetPassword(email) {
+    if (!cloudEnabled) return { error: "Keine Cloud konfiguriert." };
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      redirectTo: typeof window !== "undefined" ? window.location.origin : undefined,
+    });
+    return { error: error ? error.message : null };
+  },
+
+  async updatePassword(password) {
+    if (!cloudEnabled) return { error: "Keine Cloud konfiguriert." };
+    const { error } = await supabase.auth.updateUser({ password });
+    return { error: error ? error.message : null };
+  },
+
+  async updateName(displayName) {
+    if (!cloudEnabled) return { error: "Keine Cloud konfiguriert." };
+    const { error } = await supabase.auth.updateUser({ data: { display_name: displayName } });
+    return { error: error ? error.message : null };
+  },
+
+  // ruft callback(user|null) bei jeder Anmelde-Änderung auf
+  onChange(callback) {
+    if (!cloudEnabled) return () => {};
+    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+      callback(session?.user || null);
+    });
+    return () => { try { data?.subscription?.unsubscribe?.(); } catch {} };
+  },
+};
+
