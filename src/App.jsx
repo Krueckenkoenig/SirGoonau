@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { storage, isCloudEnabled } from "./storage";
+import { storage, isCloudEnabled, auth } from "./storage";
 
 /* ════════════════════════════════════════════════════════════════
    CORPS ALEMANNIA-THURINGIA HANNOVER ZU MAGDEBURG
@@ -438,8 +438,9 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   // Anmeldung & privater Bereich
   const [config, setConfig]   = useState({ accessCode: "" });
-  const [me, setMe]           = useState(null);          // { name, code }
+  const [me, setMe]           = useState(null);          // { name, email }
   const [authed, setAuthed]   = useState(false);
+  const [authReady, setAuthReady] = useState(!auth.enabled); // bei echter Anmeldung erst Session prüfen
   const [priv, setPriv]       = useState({ notes: "", tasks: [] }); // privat pro Person
   const [savingEnabled, setSavingEnabled] = useState(false); // erst nach erfolgreichem Laden speichern
   const editingRef = useRef(false);
@@ -466,6 +467,29 @@ export default function App() {
     document.head.appendChild(s);
   }, []);
 
+  const applyUser = useCallback((user) => {
+    if (user) {
+      const nm = user.user_metadata?.display_name || (user.email ? user.email.split("@")[0] : "Mitglied");
+      setMe({ name: nm, email: user.email || "" });
+      setAuthed(true);
+    } else {
+      setMe(null); setAuthed(false); setSavingEnabled(false);
+    }
+  }, []);
+
+  // Echte Anmeldung (Supabase): vorhandene Session prüfen + auf Änderungen hören
+  useEffect(() => {
+    if (!auth.enabled) return;
+    let unsub = () => {};
+    (async () => {
+      const user = await auth.getUser();
+      applyUser(user);
+      setAuthReady(true);
+      unsub = auth.onChange((u) => applyUser(u));
+    })();
+    return () => unsub();
+  }, [applyUser]);
+
   const reloadAll = useCallback(async () => {
     setSyncing(true);
     const [rm, re, rt, rp, rw, rc] = await Promise.all([
@@ -488,43 +512,48 @@ export default function App() {
     return { cfg: rc.ok ? rc.data : { accessCode: "" }, ok };
   }, []);
 
-  useEffect(() => { let cancelled = false; (async () => {
-    let bootOk = false;
-    try {
-      const boot = await reloadAll();
-      bootOk = boot.ok;
-      const cfg = boot.cfg;
-      const [rMe, rPriv, rWiki, rSeed] = await Promise.all([
-        getPrivate("catp-me", null),
-        getPrivate("catp-priv", { notes: "", tasks: [] }),
-        getShared(SKEY.wiki, null),
-        getShared("catp-wikiseed", 0),
-      ]);
-      if (cancelled) return;
-      if (rPriv.ok) setPriv(rPriv.data);
-      if (rMe.ok && rMe.data?.name && (!cfg.accessCode || rMe.data.code === cfg.accessCode)) { setMe(rMe.data); setAuthed(true); }
-      // Wiki-Seed/Upgrade NUR, wenn erfolgreich gelesen wurde (sonst nichts überschreiben)
-      if (boot.ok && rWiki.ok && rSeed.ok) {
-        const storedWiki = rWiki.data, seedV = rSeed.data;
-        if (!storedWiki || !storedWiki.length || seedV < WIKI_SEED_VERSION) {
-          const userArticles = (storedWiki || []).filter(a => !MANAGED_WIKI_IDS.includes(a.id));
-          const merged = [...DEFAULT_WIKI, ...userArticles];
-          setWiki(merged);
-          setShared(SKEY.wiki, merged);
-          setShared("catp-wikiseed", WIKI_SEED_VERSION);
+  useEffect(() => {
+    if (auth.enabled && !authReady) return;                 // warten, bis Session geprüft ist
+    if (auth.enabled && !authed) { setReady(true); return; } // nicht angemeldet → Login zeigen, nichts laden
+    let cancelled = false;
+    (async () => {
+      let bootOk = false;
+      try {
+        const boot = await reloadAll();
+        bootOk = boot.ok;
+        const reads = [
+          getPrivate("catp-priv", { notes: "", tasks: [] }),
+          getShared(SKEY.wiki, null),
+          getShared("catp-wikiseed", 0),
+        ];
+        if (!auth.enabled) reads.push(getPrivate("catp-me", null)); // Namens-Login merken (nur ohne echte Anmeldung)
+        const [rPriv, rWiki, rSeed, rMe] = await Promise.all(reads);
+        if (cancelled) return;
+        if (rPriv.ok) setPriv(rPriv.data);
+        if (!auth.enabled && rMe?.ok && rMe.data?.name) { setMe(rMe.data); setAuthed(true); }
+        // Wiki-Seed/Upgrade NUR bei erfolgreichem Lesen (sonst nichts überschreiben)
+        if (boot.ok && rWiki.ok && rSeed.ok) {
+          const storedWiki = rWiki.data, seedV = rSeed.data;
+          if (!storedWiki || !storedWiki.length || seedV < WIKI_SEED_VERSION) {
+            const userArticles = (storedWiki || []).filter(a => !MANAGED_WIKI_IDS.includes(a.id));
+            const merged = [...DEFAULT_WIKI, ...userArticles];
+            setWiki(merged);
+            setShared(SKEY.wiki, merged);
+            setShared("catp-wikiseed", WIKI_SEED_VERSION);
+          }
+        }
+      } catch {
+        /* Speicher gerade nicht erreichbar – App trotzdem starten, aber NICHT speichern */
+      } finally {
+        if (!cancelled) {
+          // Automatisches Speichern erst freigeben, wenn einmal sauber geladen wurde.
+          if (bootOk) setSavingEnabled(true);
+          setReady(true);
         }
       }
-    } catch {
-      /* Speicher gerade nicht erreichbar – App trotzdem starten, aber NICHT speichern */
-    } finally {
-      if (!cancelled) {
-        // Automatisches Speichern erst freigeben, wenn einmal sauber geladen wurde.
-        // So kann ein fehlgeschlagener Start niemals echte Daten mit Leerem überschreiben.
-        if (bootOk) setSavingEnabled(true);
-        setReady(true);
-      }
-    }
-  })(); return () => { cancelled = true; }; }, [reloadAll]);
+    })();
+    return () => { cancelled = true; };
+  }, [reloadAll, authReady, authed]);
   // sanfte Synchronisation alle 25 s – erst ab erfolgreichem Laden, pausiert beim Bearbeiten
   useEffect(() => {
     if (!savingEnabled) return;
@@ -543,8 +572,11 @@ export default function App() {
   // Privat (lokal) – funktioniert auch ohne Cloud
   useEffect(() => { if (ready && authed) setPrivate("catp-priv", priv); }, [priv, ready, authed]);
 
-  const handleLogin = (m) => { setMe(m); setPrivate("catp-me", m); setAuthed(true); };
-  const handleLogout = () => { setAuthed(false); setMe(null); setPrivate("catp-me", null); setView("dashboard"); };
+  const handleLogin = (m) => { setMe(m); setPrivate("catp-me", m); setAuthed(true); }; // nur Namens-Login (ohne echte Anmeldung)
+  const handleLogout = async () => {
+    if (auth.enabled) { await auth.signOut(); } else { setPrivate("catp-me", null); }
+    setAuthed(false); setMe(null); setSavingEnabled(false); setView("dashboard");
+  };
 
   const ev = events.find(e => e.id === selId);
   const openEv = (id) => { setSelId(id); setPhase("p1"); setView("detail"); };
@@ -566,14 +598,14 @@ export default function App() {
     ["mein",      "🔒", "Mein Bereich"],
   ];
 
-  if (!ready) return (
+  if ((auth.enabled && !authReady) || !ready) return (
     <div style={{ height: "100vh", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", background: P, color: G, fontFamily: "Inter, sans-serif", gap: 14 }}>
       <Wappen size={56} hero />
-      <div style={{ fontSize: 14 }}>Lade gemeinsame Corpsdaten …</div>
+      <div style={{ fontSize: 14 }}>{auth.enabled && !authReady ? "Anmeldung wird geprüft …" : "Lade gemeinsame Corpsdaten …"}</div>
     </div>
   );
 
-  if (!authed) return <Login config={config} onLogin={handleLogin} />;
+  if (!authed) return <Login onLocalLogin={handleLogin} />;
 
   const navInner = (
     <>
@@ -1263,8 +1295,6 @@ function Aktivitas({ members, setMembers, config, setConfig, data, onImport }) {
   const upd = (id, patch) => setMembers(p => p.map(m => m.id === id ? { ...m, ...patch } : m));
   const del = (id) => setMembers(p => p.filter(m => m.id !== id));
   const fileRef = useRef(null);
-  const [codeInput, setCodeInput] = useState(config.accessCode || "");
-  useEffect(() => { setCodeInput(config.accessCode || ""); }, [config.accessCode]);
 
   const exportJSON = () => {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
@@ -1319,18 +1349,23 @@ function Aktivitas({ members, setMembers, config, setConfig, data, onImport }) {
         </Box>
       )}
 
-      <Box title="Zugang & Sicherheit">
-        <div style={{ fontSize: 12, color: "#6B7280", marginBottom: 12, lineHeight: 1.6 }}>
-          Lege einen Zugangscode fest, den alle Aktiven zur Anmeldung brauchen. Bleibt das Feld leer, ist der Workspace ohne Code erreichbar. <b>Hinweis:</b> einfacher Schutz, keine verschlüsselte Anmeldung – teile den Code nur im Corps. Ein geänderter Code meldet alle erneut an.
-        </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "flex-end", maxWidth: 440 }}>
-          <div style={{ flex: 1 }}>
-            <span style={lbl}>Zugangscode des Corps</span>
-            <input value={codeInput} onChange={x => setCodeInput(x.target.value)} style={iFull} placeholder="z. B. AlemanniaThuringia1865" />
+      <Box title="Zugang & Konten">
+        {auth.enabled ? (
+          <div style={{ fontSize: 12.5, color: "#6B7280", lineHeight: 1.7 }}>
+            Der Workspace ist durch eine <b>echte Anmeldung</b> geschützt: Jedes Mitglied hat ein eigenes Konto (E-Mail + Passwort), und ohne Konto kommt niemand an die Daten.
+            <div style={{ marginTop: 10 }}>
+              <b style={{ color: G }}>Neue Mitglieder aufnehmen / Konten verwalten:</b> im Supabase-Dashboard unter <b>Authentication → Users → Add user</b> (E-Mail + Startpasswort vergeben). Ein Mitglied entfernen geht ebenda über <b>Delete user</b>.
+            </div>
+            <div style={{ marginTop: 10 }}>
+              <b style={{ color: G }}>Eigenes Passwort/Namen ändern:</b> unter <b>Mein Bereich → Konto</b>.
+            </div>
+            <div style={{ marginTop: 10, color: "#9CA3AF" }}>Es gibt bewusst kein gemeinsames „Seiten-Passwort" mehr – das wäre nie wirklich geheim gewesen. Die Anmeldung pro Person ist sicherer.</div>
           </div>
-          <button onClick={() => { setConfig(c => ({ ...c, accessCode: codeInput.trim() })); window.alert("Zugangscode gespeichert."); }} style={btnP}>Speichern</button>
-        </div>
-        <div style={{ fontSize: 11, color: config.accessCode ? GR : "#9CA3AF", marginTop: 8 }}>{config.accessCode ? "✓ Aktuell ist ein Zugangscode gesetzt." : "Derzeit kein Code – offener Zugang."}</div>
+        ) : (
+          <div style={{ fontSize: 12.5, color: "#6B7280", lineHeight: 1.7 }}>
+            Diese Version läuft <b>ohne eingerichtete Cloud</b>, daher ohne echte Anmeldung – die Daten liegen nur lokal auf diesem Gerät. Sobald in <code>config.js</code> die Supabase-Zugangsdaten eingetragen und das Projekt neu veröffentlicht ist, gilt die echte Anmeldung mit eigenem Konto pro Mitglied.
+          </div>
+        )}
       </Box>
 
       <Box title="Datensicherung">
@@ -1346,19 +1381,47 @@ function Aktivitas({ members, setMembers, config, setConfig, data, onImport }) {
 }
 
 /* ════════════════ LOGIN / ANMELDUNG ════════════════ */
-function Login({ config, onLogin }) {
-  const [name, setName] = useState("");
-  const [code, setCode] = useState("");
-  const [err, setErr]   = useState("");
+function Login({ onLocalLogin }) {
+  const cloud = auth.enabled;
+  const [email, setEmail] = useState("");
+  const [pw, setPw]       = useState("");
+  const [name, setName]   = useState("");
+  const [err, setErr]     = useState("");
+  const [info, setInfo]   = useState("");
+  const [busy, setBusy]   = useState(false);
   useEffect(() => {
     const l = document.createElement("link"); l.rel = "stylesheet";
     l.href = "https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,600;1,600&family=Inter:wght@400;500;600&display=swap";
     document.head.appendChild(l);
   }, []);
-  const submit = () => {
+  const fehlerText = (m) => {
+    if (!m) return "Anmeldung fehlgeschlagen.";
+    if (/invalid login credentials/i.test(m)) return "E-Mail oder Passwort ist nicht korrekt.";
+    if (/email not confirmed/i.test(m)) return "E-Mail-Adresse ist noch nicht bestätigt.";
+    return m;
+  };
+  const submitCloud = async () => {
+    setErr(""); setInfo("");
+    if (!email.trim() || !pw) { setErr("Bitte E-Mail und Passwort eingeben."); return; }
+    setBusy(true);
+    const { error } = await auth.signIn(email.trim(), pw);
+    setBusy(false);
+    if (error) setErr(fehlerText(error));
+    // bei Erfolg übernimmt der Anmelde-Listener automatisch
+  };
+  const submitLocal = () => {
+    setErr("");
     if (!name.trim()) { setErr("Bitte gib deinen Namen ein."); return; }
-    if (config.accessCode && code !== config.accessCode) { setErr("Zugangscode ist nicht korrekt."); return; }
-    onLogin({ name: name.trim(), code });
+    onLocalLogin({ name: name.trim() });
+  };
+  const forgot = async () => {
+    setErr(""); setInfo("");
+    if (!email.trim()) { setErr("Bitte zuerst deine E-Mail oben eintragen."); return; }
+    setBusy(true);
+    const { error } = await auth.resetPassword(email.trim());
+    setBusy(false);
+    if (error) setErr(error);
+    else setInfo("Falls die Adresse hinterlegt ist, kommt eine E-Mail zum Zurücksetzen (auch im Spam schauen).");
   };
   return (
     <div style={{ minHeight: "100vh", background: G, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Inter', sans-serif", padding: 20 }}>
@@ -1369,15 +1432,28 @@ function Login({ config, onLogin }) {
         <div style={{ display: "flex", justifyContent: "center", marginBottom: 14 }}><Wappen size={68} hero /></div>
         <h1 style={{ fontFamily: "'Playfair Display', serif", fontSize: 21, color: G, margin: "0 0 4px" }}>Corps Alemannia-Thuringia</h1>
         <div style={{ fontSize: 11, color: "#9CA3AF", textTransform: "uppercase", letterSpacing: "0.12em", marginBottom: 24 }}>Seniorats-Workspace</div>
-        <div style={{ textAlign: "left" }}>
-          <span style={lbl}>Dein Name / Couleurname</span>
-          <input value={name} onChange={x => { setName(x.target.value); setErr(""); }} onKeyDown={x => x.key === "Enter" && submit()} style={{ ...iFull, marginBottom: 14 }} placeholder="z. B. CB Krückenkönig" autoFocus />
-          <span style={lbl}>Zugangscode {config.accessCode ? "" : "(optional)"}</span>
-          <input type="password" value={code} onChange={x => { setCode(x.target.value); setErr(""); }} onKeyDown={x => x.key === "Enter" && submit()} style={iFull} placeholder={config.accessCode ? "Code des Corps" : "noch keiner gesetzt"} />
-        </div>
-        {err && <div style={{ color: R, fontSize: 12, marginTop: 12 }}>{err}</div>}
-        <button onClick={submit} style={{ ...btnP, width: "100%", marginTop: 20, padding: "11px" }}>Anmelden</button>
-        <div style={{ fontSize: 10, color: "#C4C0B5", marginTop: 16, lineHeight: 1.5 }}>Der Zugangscode ist ein einfacher Schutz vor fremden Besuchern – keine verschlüsselte Anmeldung. „Mein Bereich" ist privat und nur auf deinem Gerät/Konto sichtbar.</div>
+
+        {cloud ? (
+          <div style={{ textAlign: "left" }}>
+            <span style={lbl}>E-Mail</span>
+            <input type="email" value={email} onChange={x => { setEmail(x.target.value); setErr(""); }} onKeyDown={x => x.key === "Enter" && submitCloud()} style={{ ...iFull, marginBottom: 14 }} placeholder="dein.name@beispiel.de" autoFocus autoComplete="username" />
+            <span style={lbl}>Passwort</span>
+            <input type="password" value={pw} onChange={x => { setPw(x.target.value); setErr(""); }} onKeyDown={x => x.key === "Enter" && submitCloud()} style={iFull} placeholder="Passwort" autoComplete="current-password" />
+            {err && <div style={{ color: R, fontSize: 12, marginTop: 12 }}>{err}</div>}
+            {info && <div style={{ color: GR, fontSize: 12, marginTop: 12 }}>{info}</div>}
+            <button onClick={submitCloud} disabled={busy} style={{ ...btnP, width: "100%", marginTop: 20, padding: "11px", opacity: busy ? 0.6 : 1 }}>{busy ? "Bitte warten…" : "Anmelden"}</button>
+            <button onClick={forgot} disabled={busy} style={{ background: "none", border: "none", color: "#8a7330", fontSize: 12, cursor: "pointer", marginTop: 12 }}>Passwort vergessen?</button>
+            <div style={{ fontSize: 10, color: "#C4C0B5", marginTop: 14, lineHeight: 1.5 }}>Konten werden vom Senior/Subsenior angelegt. Du hast keins? Dann melde dich bei der zuständigen Charge.</div>
+          </div>
+        ) : (
+          <div style={{ textAlign: "left" }}>
+            <span style={lbl}>Dein Name / Couleurname</span>
+            <input value={name} onChange={x => { setName(x.target.value); setErr(""); }} onKeyDown={x => x.key === "Enter" && submitLocal()} style={iFull} placeholder="z. B. CB Krückenkönig" autoFocus />
+            {err && <div style={{ color: R, fontSize: 12, marginTop: 12 }}>{err}</div>}
+            <button onClick={submitLocal} style={{ ...btnP, width: "100%", marginTop: 20, padding: "11px" }}>Anmelden</button>
+            <div style={{ fontSize: 10, color: "#C4C0B5", marginTop: 16, lineHeight: 1.5 }}>Hinweis: ohne eingerichtete Cloud ist dies nur ein einfacher Namens-Login auf diesem Gerät – keine echte Anmeldung.</div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1392,6 +1468,21 @@ function MeinBereich({ me, priv, setPriv, editingRef }) {
   const addDoc  = () => set({ docs: [...(priv.docs || []), { id: uid(), titel: "", url: "" }] });
   const updDoc  = (id, patch) => set({ docs: (priv.docs || []).map(d => d.id === id ? { ...d, ...patch } : d) });
   const delDoc  = (id) => set({ docs: (priv.docs || []).filter(d => d.id !== id) });
+  // Konto (nur bei echter Anmeldung)
+  const [newName, setNewName] = useState(me?.name || "");
+  const [pw1, setPw1] = useState("");
+  const [kontoMsg, setKontoMsg] = useState("");
+  const saveName = async () => {
+    if (!newName.trim()) { setKontoMsg("Bitte einen Namen eingeben."); return; }
+    const { error } = await auth.updateName(newName.trim());
+    setKontoMsg(error ? ("Fehler: " + error) : "Anzeigename gespeichert – wird nach dem nächsten Anmelden überall angezeigt.");
+  };
+  const savePw = async () => {
+    if (pw1.length < 6) { setKontoMsg("Das neue Passwort muss mindestens 6 Zeichen haben."); return; }
+    const { error } = await auth.updatePassword(pw1);
+    setKontoMsg(error ? ("Fehler: " + error) : "Passwort geändert.");
+    if (!error) setPw1("");
+  };
   return (
     <div className="catp-pad" style={{ padding: "34px 40px", maxWidth: 760 }} onMouseEnter={() => { editingRef.current = true; }} onMouseLeave={() => { editingRef.current = false; }}>
       <h1 style={{ fontFamily: "'Playfair Display', serif", fontSize: 26, color: G, margin: 0 }}>🔒 Mein Bereich</h1>
@@ -1400,6 +1491,30 @@ function MeinBereich({ me, priv, setPriv, editingRef }) {
         <span style={{ fontSize: 15 }}>💾</span>
         <span style={{ fontSize: 12, color: "#6B5a2a" }}>Wird automatisch gespeichert – bleibt auch nach dem Schließen erhalten.</span>
       </div>
+
+      {auth.enabled && (
+        <Box title="Konto">
+          {me?.email && <div style={{ fontSize: 12, color: "#9CA3AF", marginBottom: 14 }}>Angemeldet als <b style={{ color: G }}>{me.email}</b></div>}
+          <div className="catp-grid-2col" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
+            <div>
+              <span style={lbl}>Anzeigename / Couleurname</span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input value={newName} onChange={x => { setNewName(x.target.value); setKontoMsg(""); }} style={iFull} placeholder="z. B. CB Krückenkönig" />
+                <button onClick={saveName} style={btnP}>Speichern</button>
+              </div>
+            </div>
+            <div>
+              <span style={lbl}>Neues Passwort</span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input type="password" value={pw1} onChange={x => { setPw1(x.target.value); setKontoMsg(""); }} style={iFull} placeholder="mind. 6 Zeichen" autoComplete="new-password" />
+                <button onClick={savePw} style={btnP}>Ändern</button>
+              </div>
+            </div>
+          </div>
+          {kontoMsg && <div style={{ fontSize: 12, color: /Fehler/.test(kontoMsg) ? R : GR, marginTop: 12 }}>{kontoMsg}</div>}
+        </Box>
+      )}
+
       <Box title="Meine Notizen">
         <textarea value={priv.notes || ""} onChange={x => set({ notes: x.target.value })} style={{ ...iTA, minHeight: 200 }} placeholder="Persönliche Notizen, Gedanken, Vorbereitung …" />
       </Box>
@@ -1443,3 +1558,5 @@ function Modal({ title, children, onClose, wide }) {
     </div>
   );
 }
+
+
